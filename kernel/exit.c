@@ -65,6 +65,7 @@
 #include <linux/cpufreq_times.h>
 #include <linux/sysfs.h>
 #include <linux/ems.h>
+#include <linux/usermode_driver.h>
 
 #include <linux/uaccess.h>
 #include <asm/unistd.h>
