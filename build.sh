@@ -15,26 +15,44 @@ unset_flags()
 Usage: $(basename "$0") [options]
 Options:
     -m, --model [value]     Specify the model code of the phone
-    -k, --ksu [Y/n]         Include KernelSU
-    -r, --recovery [y/N]    Compile kernel for an Android Recovery
+    -k, --ksu [y/n]         Include KernelSU
+    -r, --recovery [y/n]    Compile kernel for an Android Recovery
 EOF
+}
+
+# Print y or n for a yes/no option value, fail on anything else
+parse_yes_no()
+{
+    case "${1,,}" in
+        y|yes) echo y ;;
+        n|no) echo n ;;
+        *) return 1 ;;
+    esac
+}
+
+invalid_option()
+{
+    echo "Invalid or missing value for $1: '$2'" >&2
+    unset_flags
+    exit 1
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --model|-m)
+            [ -n "$2" ] || invalid_option "$1" "$2"
             MODEL="$2"
             shift 2
             ;;
         --ksu|-k)
-            KSU_OPTION="$2"
+            KSU_OPTION=$(parse_yes_no "$2") || invalid_option "$1" "$2"
             shift 2
             ;;
         --recovery|-r)
-            RECOVERY_OPTION="$2"
+            RECOVERY_OPTION=$(parse_yes_no "$2") || invalid_option "$1" "$2"
             shift 2
             ;;
-        *)\
+        *)
             unset_flags
             exit 1
             ;;
@@ -114,8 +132,7 @@ d2xks)
     SOC=exynos9825
 ;;
 *)
-    unset_flags
-    exit
+    invalid_option --model "$MODEL"
 esac
 
 if [[ "$MODEL" == "d2xks" ]]; then
@@ -127,8 +144,9 @@ if [[ "$RECOVERY_OPTION" == "y" ]]; then
     KSU_OPTION=n
 fi
 
-if [ -z $KSU_OPTION ]; then
-    read -p "Include KernelSU (y/N): " KSU_OPTION
+if [ -z "$KSU_OPTION" ]; then
+    read -p "Include KernelSU (y/N): " KSU_ANSWER
+    KSU_OPTION=$(parse_yes_no "${KSU_ANSWER:-n}") || invalid_option --ksu "$KSU_ANSWER"
 fi
 
 if [[ "$KSU_OPTION" == "y" ]]; then
