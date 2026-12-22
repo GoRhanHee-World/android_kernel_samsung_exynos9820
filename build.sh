@@ -106,6 +106,8 @@ ARCH=arm64 \
 O=out
 "
 
+KERNEL_DEFCONFIG=exynos9820_defconfig
+
 # Define specific variables
 case $MODEL in
 beyond0lte)
@@ -192,7 +194,7 @@ echo "-----------------------------------------------"
 echo "Building kernel using "$KERNEL_DEFCONFIG""
 echo "Generating configuration file..."
 echo "-----------------------------------------------"
-make ${MAKE_ARGS} -j$CORES exynos9820_defconfig $MODEL.config $KSU $RECOVERY || abort
+make ${MAKE_ARGS} -j$CORES $KERNEL_DEFCONFIG $MODEL.config $KSU $RECOVERY || abort
 
 echo "Building kernel..."
 echo "-----------------------------------------------"
@@ -266,7 +268,7 @@ if [ -z "$RECOVERY" ]; then
     cp build/update-binary build/out/$MODEL/zip/META-INF/com/google/android/update-binary || abort
     cp build/updater-script build/out/$MODEL/zip/META-INF/com/google/android/updater-script || abort
 
-    version=$(grep -o 'CONFIG_LOCALVERSION="[^"]*"' arch/arm64/configs/exynos9820_defconfig | cut -d '"' -f 2)
+    version=$(grep -o 'CONFIG_LOCALVERSION="[^"]*"' arch/arm64/configs/$KERNEL_DEFCONFIG | cut -d '"' -f 2)
 
     version=${version:1}
 
