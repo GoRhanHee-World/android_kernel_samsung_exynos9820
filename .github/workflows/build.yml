@@ -55,7 +55,7 @@ jobs:
 
       # Stock builds need it too: drivers/Kconfig sources KernelSU's Kconfig.
       # Full history is required because the KernelSU version is a commit count.
-      - name: Check out KernelSU-Next
+      - name: Check out BakaSU
         run: git submodule update --init --recursive
 
       - name: Install build dependencies
@@ -116,7 +116,7 @@ jobs:
 
           ksu_version=Disabled
           if grep -qx 'CONFIG_KSU=y' out/.config; then
-            ksu_version="$(git -C KernelSU-Next describe --tags --always) ($((10200 + $(git -C KernelSU-Next rev-list --count HEAD))))"
+            ksu_version="$(git -C KernelSU describe --tags --always) ($((30700 + $(git -C KernelSU rev-list --count HEAD))))"
           fi
           if [ "$BUILD_MODE" = ksu ] && [ "$ksu_version" = Disabled ]; then
             echo "KernelSU was not enabled in the generated configuration." >&2
@@ -136,7 +136,7 @@ jobs:
 
           - Linux version: $(make -s kernelversion 2>/dev/null)
           - Clang version: $(toolchain/neutron_18/bin/clang --version | head -n1)
-          - KernelSU-Next: $ksu_version
+          - BakaSU: $ksu_version
           - Commit: $sha
           - Build time: $BUILD_DURATION
 
