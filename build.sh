@@ -133,6 +133,8 @@ fi
 
 if [[ "$KSU_OPTION" == "y" ]]; then
     KSU=ksu.config
+else
+    KSU=stock.config
 fi
 
 rm -rf build/out/$MODEL
@@ -143,7 +145,7 @@ mkdir -p build/out/$MODEL/zip/META-INF/com/google/android
 echo "-----------------------------------------------"
 echo "Defconfig: "$KERNEL_DEFCONFIG""
 
-if [ -z "$KSU" ]; then
+if [[ "$KSU_OPTION" != "y" ]]; then
     echo "KSU: No"
 else
     echo "KSU: Yes"
