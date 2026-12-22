@@ -9,10 +9,10 @@ on:
         default: all
         options: [all, beyond0lte, beyond1lte, beyond2lte, beyondx, d1, d1xks, d2s, d2x, d2xks]
       build_mode:
-        description: Kernel variant
+        description: Kernel variant (both = stock + ksu, all = both + recovery)
         type: choice
         default: both
-        options: [both, stock, ksu]
+        options: [both, stock, ksu, recovery, all]
       release:
         description: Publish a GitHub release
         type: boolean
@@ -27,7 +27,7 @@ jobs:
     outputs:
       build_date: ${{ steps.date.outputs.build_date }}
       devices: ${{ inputs.device == 'all' && '["beyond0lte","beyond1lte","beyond2lte","beyondx","d1","d1xks","d2s","d2x","d2xks"]' || format('["{0}"]', inputs.device) }}
-      modes: ${{ inputs.build_mode == 'both' && '["stock","ksu"]' || format('["{0}"]', inputs.build_mode) }}
+      modes: ${{ inputs.build_mode == 'all' && '["stock","ksu","recovery"]' || inputs.build_mode == 'both' && '["stock","ksu"]' || format('["{0}"]', inputs.build_mode) }}
     steps:
       - name: Choose a shared build date
         id: date
@@ -78,9 +78,12 @@ jobs:
         id: build
         run: |
           start_time=$SECONDS
-          ksu=n
-          if [ "$BUILD_MODE" = ksu ]; then ksu=y; fi
-          ./build.sh --model "$DEVICE" --ksu "$ksu"
+          case "$BUILD_MODE" in
+            ksu) args=(--ksu y) ;;
+            recovery) args=(--recovery y) ;;
+            *) args=(--ksu n) ;;
+          esac
+          ./build.sh --model "$DEVICE" "${args[@]}"
           duration=$((SECONDS - start_time))
           echo "duration=$((duration / 60))m $((duration % 60))s" >> "$GITHUB_OUTPUT"
 
@@ -89,8 +92,23 @@ jobs:
           BUILD_DURATION: ${{ steps.build.outputs.duration }}
         run: |
           shopt -s nullglob
-          # build.sh stores d2xks output under d2x, so match any model directory.
-          zip_files=(build/out/*/*.zip)
+          # build.sh stores d2xks output under d2x.
+          out_dir=build/out/${DEVICE/d2xks/d2x}
+
+          # Never publish an incomplete zip, whatever build.sh reported.
+          images=(Image dtb.img dtbo.img)
+          if [ "$BUILD_MODE" != recovery ]; then images+=(boot.img); fi
+          for image in "${images[@]}"; do
+            if [ ! -s "$out_dir/$image" ]; then
+              echo "Missing or empty build output: $image" >&2
+              exit 1
+            fi
+          done
+          # Recovery builds only leave raw images behind, for use in a TWRP tree.
+          if [ "$BUILD_MODE" = recovery ]; then
+            (cd "$out_dir" && zip recovery-kernel.zip Image dtb.img dtbo.img)
+          fi
+          zip_files=("$out_dir"/*.zip)
           if [ "${#zip_files[@]}" -ne 1 ]; then
             echo "Expected exactly one ZIP for $DEVICE ($BUILD_MODE), found ${#zip_files[@]}." >&2
             exit 1
@@ -103,8 +121,8 @@ jobs:
           if [ "$BUILD_MODE" = ksu ] && [ "$ksu_version" = Disabled ]; then
             echo "KernelSU was not enabled in the generated configuration." >&2
             exit 1
-          elif [ "$BUILD_MODE" = stock ] && [ "$ksu_version" != Disabled ]; then
-            echo "KernelSU is enabled in the stock configuration." >&2
+          elif [ "$BUILD_MODE" != ksu ] && [ "$ksu_version" != Disabled ]; then
+            echo "KernelSU is enabled in the $BUILD_MODE configuration." >&2
             exit 1
           fi
 
