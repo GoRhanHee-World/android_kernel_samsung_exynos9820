@@ -1,0 +1,170 @@
+name: Kernel builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: Device to build
+        type: choice
+        default: all
+        options: [all, beyond0lte, beyond1lte, beyond2lte, beyondx, d1, d1xks, d2s, d2x, d2xks]
+      build_mode:
+        description: Kernel variant
+        type: choice
+        default: both
+        options: [both, stock, ksu]
+      release:
+        description: Publish a GitHub release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      build_date: ${{ steps.date.outputs.build_date }}
+      devices: ${{ inputs.device == 'all' && '["beyond0lte","beyond1lte","beyond2lte","beyondx","d1","d1xks","d2s","d2x","d2xks"]' || format('["{0}"]', inputs.device) }}
+      modes: ${{ inputs.build_mode == 'both' && '["stock","ksu"]' || format('["{0}"]', inputs.build_mode) }}
+    steps:
+      - name: Choose a shared build date
+        id: date
+        env:
+          TZ: Asia/Seoul
+        run: echo "build_date=$(date '+%Y%m%d')" >> "$GITHUB_OUTPUT"
+
+  build-kernel:
+    name: ${{ matrix.device }} (${{ matrix.build_mode }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJSON(needs.prepare.outputs.devices) }}
+        build_mode: ${{ fromJSON(needs.prepare.outputs.modes) }}
+    env:
+      DEVICE: ${{ matrix.device }}
+      BUILD_MODE: ${{ matrix.build_mode }}
+      BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+      TZ: Asia/Seoul
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      # Stock builds need it too: drivers/Kconfig sources KernelSU's Kconfig.
+      # Full history is required because the KernelSU version is a commit count.
+      - name: Check out KernelSU-Next
+        run: git submodule update --init --recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y bc bison flex cpio zip zstd wget patchelf \
+            libarchive-tools libssl-dev libelf-dev
+
+      # build.sh downloads the toolchain when it is not cached. Its glibc patch
+      # points the binaries at ~/.neutron-tc, so both must be cached together.
+      - name: Cache Clang toolchain
+        uses: actions/cache@v5
+        with:
+          path: |
+            toolchain/neutron_18
+            ~/.neutron-tc
+          key: neutron-clang-18-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.sh') }}
+
+      - name: Build kernel
+        id: build
+        run: |
+          start_time=$SECONDS
+          ksu=n
+          if [ "$BUILD_MODE" = ksu ]; then ksu=y; fi
+          ./build.sh --model "$DEVICE" --ksu "$ksu"
+          duration=$((SECONDS - start_time))
+          echo "duration=$((duration / 60))m $((duration % 60))s" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare build bundle
+        env:
+          BUILD_DURATION: ${{ steps.build.outputs.duration }}
+        run: |
+          shopt -s nullglob
+          # build.sh stores d2xks output under d2x, so match any model directory.
+          zip_files=(build/out/*/*.zip)
+          if [ "${#zip_files[@]}" -ne 1 ]; then
+            echo "Expected exactly one ZIP for $DEVICE ($BUILD_MODE), found ${#zip_files[@]}." >&2
+            exit 1
+          fi
+
+          ksu_version=Disabled
+          if grep -qx 'CONFIG_KSU=y' out/.config; then
+            ksu_version="$(git -C KernelSU-Next describe --tags --always) ($((10200 + $(git -C KernelSU-Next rev-list --count HEAD))))"
+          fi
+          if [ "$BUILD_MODE" = ksu ] && [ "$ksu_version" = Disabled ]; then
+            echo "KernelSU was not enabled in the generated configuration." >&2
+            exit 1
+          elif [ "$BUILD_MODE" = stock ] && [ "$ksu_version" != Disabled ]; then
+            echo "KernelSU is enabled in the stock configuration." >&2
+            exit 1
+          fi
+
+          name=$(sed -n 's/^CONFIG_LOCALVERSION="-\{0,1\}\(.*\)"$/\1/p' out/.config)
+          sha=$(git rev-parse --short=8 HEAD)
+          mkdir -p bundle
+          cp "${zip_files[0]}" "bundle/${name:-kernel}-$DEVICE-$BUILD_MODE-$BUILD_DATE-$sha.zip"
+
+          cat > "bundle/notes-$DEVICE-$BUILD_MODE.md" <<EOF
+          ### $DEVICE ($BUILD_MODE)
+
+          - Linux version: $(make -s kernelversion 2>/dev/null)
+          - Clang version: $(toolchain/neutron_18/bin/clang --version | head -n1)
+          - KernelSU-Next: $ksu_version
+          - Commit: $sha
+          - Build time: $BUILD_DURATION
+
+          EOF
+          cat "bundle/notes-$DEVICE-$BUILD_MODE.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload kernel
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-${{ matrix.device }}-${{ matrix.build_mode }}
+          path: bundle/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  release:
+    name: Publish release
+    needs: [prepare, build-kernel]
+    # Publish the kernels that built even if another device failed.
+    if: ${{ inputs.release && !cancelled() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download kernels
+        uses: actions/download-artifact@v8
+        with:
+          pattern: kernel-*
+          path: bundles
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+          TAG: ${{ needs.prepare.outputs.build_date }}-${{ github.run_number }}.${{ github.run_attempt }}
+        run: |
+          shopt -s nullglob
+          zips=(bundles/*.zip)
+          if [ "${#zips[@]}" -eq 0 ]; then
+            echo "No kernels were built; nothing to release." >&2
+            exit 1
+          fi
+          cat bundles/notes-*.md > release-notes.md
+          gh release create "$TAG" "${zips[@]}" \
+            --target "$GITHUB_SHA" \
+            --title "Kernel $(date -d "$BUILD_DATE" '+%Y-%m-%d') (#$GITHUB_RUN_NUMBER)" \
+            --notes-file release-notes.md
