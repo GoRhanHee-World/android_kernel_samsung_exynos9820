@@ -1,5 +1,8 @@
 #!/bin/bash
 
+# Let "|| abort" catch a failure anywhere in a pipeline
+set -o pipefail
+
 abort()
 {
     cd -
@@ -7,6 +10,14 @@ abort()
     echo "Kernel compilation failed! Exiting..."
     echo "-----------------------------------------------"
     exit -1
+}
+
+# Remove the incomplete toolchain so that the next build downloads it again
+toolchain_abort()
+{
+    echo "Failed to set up the toolchain!"
+    rm -rf "$CLANG_DIR"
+    abort
 }
 
 unset_flags()
@@ -76,11 +87,13 @@ if [ ! -f "$CLANG_DIR/bin/clang-18" ]; then
     rm -rf $CLANG_DIR
     mkdir -p $CLANG_DIR
     pushd toolchain/neutron_18 > /dev/null
-    bash <(curl -s "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") -S=05012024
+    ANTMAN=$(curl -fsSL "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") || toolchain_abort
+    bash <(echo "$ANTMAN") -S=05012024 || toolchain_abort
     echo "-----------------------------------------------"
     echo "Patching toolchain..."
     echo "-----------------------------------------------"
-    bash <(curl -s "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") --patch=glibc
+    bash <(echo "$ANTMAN") --patch=glibc || toolchain_abort
+    ./bin/clang-18 --version || toolchain_abort
     echo "-----------------------------------------------"
     echo "Cleaning up..."
     popd > /dev/null
@@ -203,27 +216,27 @@ OUTPUT_FILE=build/out/$MODEL/boot.img
 
 ## Build auxiliary boot.img files
 # Copy kernel to build
-cp out/arch/arm64/boot/Image build/out/$MODEL
+cp out/arch/arm64/boot/Image build/out/$MODEL || abort
 
 echo "-----------------------------------------------"
 # Build dtb
 if [[ "$SOC" == "exynos9820" ]]; then
     echo "Building common exynos9820 Device Tree Blob Image..."
     echo "-----------------------------------------------"
-    ./toolchain/mkdtimg cfg_create build/out/$MODEL/dtb.img build/dtconfigs/exynos9820.cfg -d out/arch/arm64/boot/dts/exynos
+    ./toolchain/mkdtimg cfg_create build/out/$MODEL/dtb.img build/dtconfigs/exynos9820.cfg -d out/arch/arm64/boot/dts/exynos || abort
 fi
 
 if [[ "$SOC" == "exynos9825" ]]; then
     echo "Building common exynos9825 Device Tree Blob Image..."
     echo "-----------------------------------------------"
-    ./toolchain/mkdtimg cfg_create build/out/$MODEL/dtb.img build/dtconfigs/exynos9825.cfg -d out/arch/arm64/boot/dts/exynos
+    ./toolchain/mkdtimg cfg_create build/out/$MODEL/dtb.img build/dtconfigs/exynos9825.cfg -d out/arch/arm64/boot/dts/exynos || abort
 fi
 echo "-----------------------------------------------"
 
 # Build dtbo
 echo "Building Device Tree Blob Output Image for "$MODEL"..."
 echo "-----------------------------------------------"
-./toolchain/mkdtimg cfg_create build/out/$MODEL/dtbo.img build/dtconfigs/$MODEL.cfg -d out/arch/arm64/boot/dts/samsung
+./toolchain/mkdtimg cfg_create build/out/$MODEL/dtbo.img build/dtconfigs/$MODEL.cfg -d out/arch/arm64/boot/dts/samsung || abort
 echo "-----------------------------------------------"
 
 if [ -z "$RECOVERY" ]; then
@@ -247,11 +260,11 @@ if [ -z "$RECOVERY" ]; then
     # Build zip
     echo "Building zip..."
     echo "-----------------------------------------------"
-    cp build/out/$MODEL/boot.img build/out/$MODEL/zip/files/boot.img
-    cp build/out/$MODEL/dtb.img build/out/$MODEL/zip/files/dtb.img
-    cp build/out/$MODEL/dtbo.img build/out/$MODEL/zip/files/dtbo.img
-    cp build/update-binary build/out/$MODEL/zip/META-INF/com/google/android/update-binary
-    cp build/updater-script build/out/$MODEL/zip/META-INF/com/google/android/updater-script
+    cp build/out/$MODEL/boot.img build/out/$MODEL/zip/files/boot.img || abort
+    cp build/out/$MODEL/dtb.img build/out/$MODEL/zip/files/dtb.img || abort
+    cp build/out/$MODEL/dtbo.img build/out/$MODEL/zip/files/dtbo.img || abort
+    cp build/update-binary build/out/$MODEL/zip/META-INF/com/google/android/update-binary || abort
+    cp build/updater-script build/out/$MODEL/zip/META-INF/com/google/android/updater-script || abort
 
     version=$(grep -o 'CONFIG_LOCALVERSION="[^"]*"' arch/arm64/configs/exynos9820_defconfig | cut -d '"' -f 2)
 
@@ -271,7 +284,7 @@ if [ -z "$RECOVERY" ]; then
     else
         NAME="$version"_"$MODEL"_UNOFFICIAL_"$DATE".zip
     fi
-    zip -r ../"$NAME" .
+    zip -r ../"$NAME" . || abort
     popd > /dev/null
 fi
 
