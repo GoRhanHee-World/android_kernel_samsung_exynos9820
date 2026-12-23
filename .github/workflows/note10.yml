@@ -1,0 +1,35 @@
+name: Build for Galaxy Note10 series
+
+on:
+  workflow_dispatch:
+    inputs:
+      recovery:
+        description: Also build recovery images (artifact only, not released)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-note10:
+    name: Build ${{ matrix.device }} (stock + ksu)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: d1
+            device_name: Galaxy Note10
+          - device: d1xks
+            device_name: Galaxy Note10 5G (Korea)
+          - device: d2s
+            device_name: Galaxy Note10+
+          - device: d2x
+            device_name: Galaxy Note10+ 5G
+          - device: d2xks
+            device_name: Galaxy Note10+ 5G (Korea)
+    uses: ./.github/workflows/build.yml
+    with:
+      device: ${{ matrix.device }}
+      device_name: ${{ matrix.device_name }}
+      recovery: ${{ inputs.recovery }}

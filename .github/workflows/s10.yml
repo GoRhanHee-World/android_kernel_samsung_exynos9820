@@ -1,0 +1,33 @@
+name: Build for Galaxy S10 series
+
+on:
+  workflow_dispatch:
+    inputs:
+      recovery:
+        description: Also build recovery images (artifact only, not released)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-s10:
+    name: Build ${{ matrix.device }} (stock + ksu)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: beyond0lte
+            device_name: Galaxy S10e
+          - device: beyond1lte
+            device_name: Galaxy S10
+          - device: beyond2lte
+            device_name: Galaxy S10+
+          - device: beyondx
+            device_name: Galaxy S10 5G
+    uses: ./.github/workflows/build.yml
+    with:
+      device: ${{ matrix.device }}
+      device_name: ${{ matrix.device_name }}
+      recovery: ${{ inputs.recovery }}

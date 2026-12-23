@@ -8,18 +8,24 @@ on:
         type: choice
         default: all
         options: [all, beyond0lte, beyond1lte, beyond2lte, beyondx, d1, d1xks, d2s, d2x, d2xks]
-      build_mode:
-        description: Kernel variant (both = stock + ksu, all = both + recovery)
-        type: choice
-        default: both
-        options: [both, stock, ksu, recovery, all]
-      release:
-        description: Publish a GitHub release
+      recovery:
+        description: Also build recovery images (artifact only, not released)
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      device:
+        type: string
+        required: true
+      device_name:
+        type: string
+        required: true
+      recovery:
         type: boolean
         default: false
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   prepare:
@@ -27,18 +33,20 @@ jobs:
     outputs:
       build_date: ${{ steps.date.outputs.build_date }}
       devices: ${{ inputs.device == 'all' && '["beyond0lte","beyond1lte","beyond2lte","beyondx","d1","d1xks","d2s","d2x","d2xks"]' || format('["{0}"]', inputs.device) }}
-      modes: ${{ inputs.build_mode == 'all' && '["stock","ksu","recovery"]' || inputs.build_mode == 'both' && '["stock","ksu"]' || format('["{0}"]', inputs.build_mode) }}
+      modes: ${{ inputs.recovery && '["stock","ksu","recovery"]' || '["stock","ksu"]' }}
     steps:
-      - name: Choose a shared build date
+      - name: Choose a shared build date for every mode
         id: date
         env:
           TZ: Asia/Seoul
         run: echo "build_date=$(date '+%Y%m%d')" >> "$GITHUB_OUTPUT"
 
   build-kernel:
-    name: ${{ matrix.device }} (${{ matrix.build_mode }})
+    name: ${{ inputs.device_name || matrix.device }} (${{ matrix.build_mode }})
     needs: prepare
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -129,11 +137,13 @@ jobs:
           name=$(sed -n 's/^CONFIG_LOCALVERSION="-\{0,1\}\(.*\)"$/\1/p' out/.config)
           sha=$(git rev-parse --short=8 HEAD)
           mkdir -p bundle
-          cp "${zip_files[0]}" "bundle/${name:-kernel}-$DEVICE-$BUILD_MODE-$BUILD_DATE-$sha.zip"
+          cp "${zip_files[0]}" "bundle/${name:-kernel}-$BUILD_MODE-$BUILD_DATE-$sha-$DEVICE.zip"
 
-          cat > "bundle/notes-$DEVICE-$BUILD_MODE.md" <<EOF
-          ### $DEVICE ($BUILD_MODE)
+          cat > "bundle/release-notes-$BUILD_MODE.md" <<EOF
+          ### $BUILD_MODE
 
+          - Device: $DEVICE
+          - Build date: $(date -d "$BUILD_DATE" '+%d %B %Y')
           - Linux version: $(make -s kernelversion 2>/dev/null)
           - Clang version: $(toolchain/neutron_18/bin/clang --version | head -n1)
           - BakaSU: $ksu_version
@@ -141,48 +151,68 @@ jobs:
           - Build time: $BUILD_DURATION
 
           EOF
-          cat "bundle/notes-$DEVICE-$BUILD_MODE.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "bundle/release-notes-$BUILD_MODE.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload kernel
         uses: actions/upload-artifact@v7
         with:
-          name: kernel-${{ matrix.device }}-${{ matrix.build_mode }}
+          name: ${{ matrix.build_mode == 'recovery' && format('recovery-{0}', matrix.device) || format('kernel-{0}-{1}', matrix.device, matrix.build_mode) }}
           path: bundle/*
           if-no-files-found: error
           compression-level: 0
           overwrite: true
 
-  release:
-    name: Publish release
+  publish:
+    name: Publish ${{ inputs.device_name || matrix.device }} (stock + ksu)
     needs: [prepare, build-kernel]
-    # Publish the kernels that built even if another device failed.
-    if: ${{ inputs.release && !cancelled() && needs.prepare.result == 'success' }}
+    # Publish the devices that built even if another one failed.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJSON(needs.prepare.outputs.devices) }}
+    # Two runs must not replace the same release at the same time.
+    concurrency:
+      group: publish-${{ matrix.device }}
+    env:
+      DEVICE: ${{ matrix.device }}
+      BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
     steps:
-      - name: Download kernels
+      # The bundles are kept so that "Re-run failed jobs" can publish again.
+      - name: Download stock and ksu bundles
         uses: actions/download-artifact@v8
         with:
-          pattern: kernel-*
+          pattern: kernel-${{ matrix.device }}-*
           path: bundles
-          merge-multiple: true
 
-      - name: Create release
+      - name: Validate both modes and combine release notes
+        run: |
+          shopt -s nullglob
+          mkdir -p release
+          for mode in stock ksu; do
+            dir=bundles/kernel-$DEVICE-$mode
+            zip_files=("$dir"/*-"$mode"-"$BUILD_DATE"-*-"$DEVICE".zip)
+            if [ "${#zip_files[@]}" -ne 1 ] || [ ! -s "$dir/release-notes-$mode.md" ]; then
+              echo "Expected one ZIP and release notes for $DEVICE ($mode)." >&2
+              exit 1
+            fi
+            cp "${zip_files[0]}" release/
+            cat "$dir/release-notes-$mode.md" >> release-notes.md
+          done
+
+      - name: Publish release with both modes
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
-          TAG: ${{ needs.prepare.outputs.build_date }}-${{ github.run_number }}.${{ github.run_attempt }}
         run: |
-          shopt -s nullglob
-          zips=(bundles/*.zip)
-          if [ "${#zips[@]}" -eq 0 ]; then
-            echo "No kernels were built; nothing to release." >&2
-            exit 1
+          tag=$DEVICE-$BUILD_DATE
+          # A rebuild on the same day replaces the release and moves its tag, so
+          # that the tag always matches the commit the kernels were built from.
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release delete "$tag" --cleanup-tag --yes
           fi
-          cat bundles/notes-*.md > release-notes.md
-          gh release create "$TAG" "${zips[@]}" \
+          gh release create "$tag" release/*.zip \
             --target "$GITHUB_SHA" \
-            --title "Kernel $(date -d "$BUILD_DATE" '+%Y-%m-%d') (#$GITHUB_RUN_NUMBER)" \
+            --title "$DEVICE - $(date -d "$BUILD_DATE" '+%Y-%m-%d')" \
             --notes-file release-notes.md
