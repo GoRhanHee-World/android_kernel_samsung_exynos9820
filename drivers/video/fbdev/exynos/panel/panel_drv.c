@@ -2108,6 +2108,12 @@ static int panel_set_error_cb(struct v4l2_subdev *sd)
 #define PANEL_LINK_CHECK_CNT	(3)
 #define PANEL_LINK_RECOVERY_INTERVAL_MSEC	(3000)
 
+/* TEST ONLY */
+static bool link_recovery = true;
+module_param(link_recovery, bool, 0600);
+static bool force_link_broken;
+module_param(force_link_broken, bool, 0600);
+
 static bool panel_dsim_is_active(struct panel_device *panel)
 {
 	int dsi_state;
@@ -2127,6 +2133,11 @@ static bool panel_dsim_is_active(struct panel_device *panel)
 static int panel_link_state(struct panel_device *panel)
 {
 	int i, ret;
+
+	if (force_link_broken) {
+		pr_info("PANELTEST pretend that the link is broken\n");
+		return PANEL_STATE_NOK;
+	}
 
 	if (panel->state.connect_panel == PANEL_DISCONNECT ||
 			!find_panel_resource(&panel->panel_data, "rddpm"))
@@ -2212,6 +2223,9 @@ static void link_recovery_handler(struct work_struct *work)
 
 	panel_err("PANEL:ERR:%s:link is broken, power cycle the panel\n",
 			__func__);
+	if (!link_recovery)
+		return;
+	force_link_broken = false;
 	if (panel_error_cb(panel))
 		panel_err("PANEL:ERR:%s:failed to recover panel\n", __func__);
 	panel->ktime_link_recovery = ktime_get();

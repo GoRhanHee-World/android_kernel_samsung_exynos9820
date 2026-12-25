@@ -9,6 +9,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/moduleparam.h>
 #include <linux/device.h>
 #include <linux/of_gpio.h>
 #include <video/mipi_display.h>
@@ -27,6 +28,14 @@
 #include "dimming.h"
 #include "panel_dimming.h"
 #endif
+
+/* TEST ONLY: change the timing of the init sequence, 0 keeps the default */
+static unsigned int sleep_out_delay_us;
+module_param(sleep_out_delay_us, uint, 0600);
+static unsigned int post_diag_delay_us;
+module_param(post_diag_delay_us, uint, 0600);
+static bool skip_self_diag;
+module_param(skip_self_diag, bool, 0600);
 
 const char *cmd_type_name[] = {
 	[CMD_TYPE_NONE] = "NONE",
@@ -595,6 +604,15 @@ static int panel_do_delay(struct panel_device *panel, struct delayinfo *info, kt
 		panel_err("%s, invalid paramter (panel %p, info %p)\n",
 				__func__, panel, info);
 		return -EINVAL;
+	}
+
+	if (info->name && strstr(info->name, "wait_sleep_out")) {
+		unsigned int usec = sleep_out_delay_us ? : info->usec;
+
+		usleep_range(usec, usec + 1);
+		pr_info("PANELTEST sleep_out want %u took %lld us\n", usec,
+				ktime_to_us(ktime_sub(ktime_get(), s_time)));
+		return 0;
 	}
 
 	if (ktime_after(e_time, ktime_add_us(s_time, info->usec))) {
@@ -1191,6 +1209,19 @@ int panel_do_seqtbl(struct panel_device *panel, struct seqinfo *seqtbl)
 			ret = panel_do_init_maptbl(panel, (struct maptbl *)cmdtbl[i]);
 			break;
 		case CMD_TYPE_DMP:
+			if (((struct dumpinfo *)cmdtbl[i])->name &&
+					!strcmp(((struct dumpinfo *)cmdtbl[i])->name, "self_diag")) {
+				ktime_t t = ktime_get();
+
+				if (!skip_self_diag)
+					ret = panel_dumpinfo_update(panel, (struct dumpinfo *)cmdtbl[i]);
+				pr_info("PANELTEST self_diag took %lld us skip %d post %u us\n",
+						ktime_to_us(ktime_sub(ktime_get(), t)),
+						skip_self_diag, post_diag_delay_us);
+				if (post_diag_delay_us)
+					usleep_range(post_diag_delay_us, post_diag_delay_us + 1);
+				break;
+			}
 			ret = panel_dumpinfo_update(panel, (struct dumpinfo *)cmdtbl[i]);
 			break;
 #ifdef CONFIG_SUPPORT_POC_SPI
