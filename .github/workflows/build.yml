@@ -166,7 +166,7 @@ jobs:
     name: Publish ${{ inputs.device_name || matrix.device }} (stock + ksu)
     needs: [prepare, build-kernel]
     # Publish the devices that built even if another one failed.
-    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    if: false
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
