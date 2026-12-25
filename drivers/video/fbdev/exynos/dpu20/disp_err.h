@@ -46,10 +46,11 @@ struct disp_error_cb_info {
 #define DEFINE_DISP_ERROR_CB_INFO(name, cb_func, cb_data) \
 	struct disp_error_cb_info name = __DISP_ERROR_CB_INFO_INITIALIZER(cb_func, cb_data)
 
-#define DISP_ERROR_CB_RETRY_CNT	(1)
+#define DISP_ERROR_CB_RETRY_CNT	(3)
 #define DISP_CHECK_STATUS_OK	(0)
 #define DISP_CHECK_STATUS_NODEV	(1 << 0)	/* UB_CON_DET */
 #define DISP_CHECK_STATUS_ELOFF	(1 << 1)	/* DISP_DET */
+#define DISP_CHECK_STATUS_LINK	(1 << 2)	/* DSI read */
 #define IS_DISP_CHECK_STATUS_DISCONNECTED(_status_) ((_status_) & (DISP_CHECK_STATUS_NODEV))
 #define IS_DISP_CHECK_STATUS_NOK(_status_) ((_status_) != (DISP_CHECK_STATUS_OK))
 

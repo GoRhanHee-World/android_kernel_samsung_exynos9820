@@ -79,6 +79,7 @@ static char *panel_work_names[] = {
 	[PANEL_WORK_DIM_FLASH] = "dim-flash",
 #endif
 	[PANEL_WORK_CHECK_CONDITION] = "panel-condition-check",
+	[PANEL_WORK_LINK_RECOVERY] = "panel-link-recovery",
 };
 
 static void disp_det_handler(struct work_struct *data);
@@ -86,6 +87,8 @@ static void conn_det_handler(struct work_struct *data);
 static void err_fg_handler(struct work_struct *data);
 static void dim_flash_handler(struct work_struct *work);
 static void panel_condition_handler(struct work_struct *work);
+static void link_recovery_handler(struct work_struct *work);
+static int panel_link_state(struct panel_device *panel);
 
 static panel_wq_handler panel_wq_handlers[] = {
 	[PANEL_WORK_DISP_DET] = disp_det_handler,
@@ -96,6 +99,7 @@ static panel_wq_handler panel_wq_handlers[] = {
 	[PANEL_WORK_DIM_FLASH] = dim_flash_handler,
 #endif
 	[PANEL_WORK_CHECK_CONDITION] = panel_condition_handler,
+	[PANEL_WORK_LINK_RECOVERY] = link_recovery_handler,
 };
 
 /* panel gpio */
@@ -1248,6 +1252,7 @@ bool show_copr_value(struct panel_device *panel, int frame_cnt)
 static void panel_condition_handler(struct work_struct *work)
 {
 	int ret = 0;
+	bool link_broken = false;
 	struct panel_work *w = container_of(to_delayed_work(work),
 			struct panel_work, dwork);
 	struct panel_device *panel =
@@ -1269,6 +1274,7 @@ static void panel_condition_handler(struct work_struct *work)
 		ret = panel_do_seqtbl_by_index(panel, PANEL_CHECK_CONDITION_SEQ);
 		if (unlikely(ret < 0))
 			panel_err("%s failed to write panel check\n", __func__);
+		link_broken = panel_link_state(panel) == PANEL_STATE_NOK;
 		if (show_copr_value(panel, condition->frame_cnt))
 			clear_check_wq_var(condition);
 		else
@@ -1278,6 +1284,7 @@ static void panel_condition_handler(struct work_struct *work)
 		ret = panel_do_seqtbl_by_index(panel, PANEL_CHECK_CONDITION_SEQ);
 		if (unlikely(ret < 0))
 			panel_err("%s failed to write panel check\n", __func__);
+		link_broken = panel_link_state(panel) == PANEL_STATE_NOK;
 		clear_check_wq_var(condition);
 		break;
 	case CHECK_NORMAL_PANEL_INFO:
@@ -1291,6 +1298,9 @@ static void panel_condition_handler(struct work_struct *work)
 	}
 	mutex_unlock(&w->lock);
 	atomic_set(&w->running, 0);
+	if (link_broken)
+		queue_delayed_work(panel->work[PANEL_WORK_LINK_RECOVERY].wq,
+				&panel->work[PANEL_WORK_LINK_RECOVERY].dwork, 0);
 	panel_wake_unlock(panel);
 }
 
@@ -2095,6 +2105,53 @@ static int panel_set_error_cb(struct v4l2_subdev *sd)
 	return 0;
 }
 
+#define PANEL_LINK_CHECK_CNT	(3)
+#define PANEL_LINK_RECOVERY_INTERVAL_MSEC	(3000)
+
+static bool panel_dsim_is_active(struct panel_device *panel)
+{
+	int dsi_state;
+
+	if (!panel->mipi_drv.get_state)
+		return false;
+
+	dsi_state = panel->mipi_drv.get_state(panel->dsi_id);
+
+	return dsi_state == DSIM_STATE_ON || dsi_state == DSIM_STATE_DOZE;
+}
+
+/*
+ * Read the power mode of the DDI to see if it still understands us.
+ * The link is only reported as broken if every read failed while DSIM was on.
+ */
+static int panel_link_state(struct panel_device *panel)
+{
+	int i, ret;
+
+	if (panel->state.connect_panel == PANEL_DISCONNECT ||
+			!find_panel_resource(&panel->panel_data, "rddpm"))
+		return PANEL_STATE_OK;
+
+	for (i = 0; i < PANEL_LINK_CHECK_CNT; i++) {
+		if (panel->state.cur_state != PANEL_STATE_NORMAL &&
+				panel->state.cur_state != PANEL_STATE_ALPM)
+			return PANEL_STATE_OK;
+
+		if (!panel_dsim_is_active(panel))
+			return PANEL_STATE_OK;
+
+		mutex_lock(&panel->op_lock);
+		ret = panel_resource_update_by_name(panel, "rddpm");
+		mutex_unlock(&panel->op_lock);
+		if (!ret)
+			return PANEL_STATE_OK;
+
+		usleep_range(5000, 6000);
+	}
+
+	return panel_dsim_is_active(panel) ? PANEL_STATE_NOK : PANEL_STATE_OK;
+}
+
 static int panel_check_cb(struct panel_device *panel)
 {
 	int status = DISP_CHECK_STATUS_OK;
@@ -2103,6 +2160,9 @@ static int panel_check_cb(struct panel_device *panel)
 		status |= DISP_CHECK_STATUS_NODEV;
 	if (panel_disp_det_state(panel) == PANEL_STATE_NOK)
 		status |= DISP_CHECK_STATUS_ELOFF;
+	if (status == DISP_CHECK_STATUS_OK &&
+			panel_link_state(panel) == PANEL_STATE_NOK)
+		status |= DISP_CHECK_STATUS_LINK;
 
 	return status;
 }
@@ -2124,6 +2184,37 @@ static int panel_error_cb(struct panel_device *panel)
 	}
 
 	return ret;
+}
+
+/*
+ * The DDI can end up in a state where it rejects everything sent over DSI,
+ * while disp_det stays normal. Only a power cycle gets it out of there, and
+ * DECON hits BUG() once the DDI stops sending TE.
+ */
+static void link_recovery_handler(struct work_struct *work)
+{
+	struct panel_work *w = container_of(to_delayed_work(work),
+			struct panel_work, dwork);
+	struct panel_device *panel =
+		container_of(w, struct panel_device, work[PANEL_WORK_LINK_RECOVERY]);
+	ktime_t now = ktime_get();
+
+	if (panel->ktime_link_recovery &&
+			ktime_ms_delta(now, panel->ktime_link_recovery) <
+			PANEL_LINK_RECOVERY_INTERVAL_MSEC) {
+		panel_err("PANEL:ERR:%s:link broke again right after recovery\n",
+				__func__);
+		return;
+	}
+
+	if (panel_link_state(panel) == PANEL_STATE_OK)
+		return;
+
+	panel_err("PANEL:ERR:%s:link is broken, power cycle the panel\n",
+			__func__);
+	if (panel_error_cb(panel))
+		panel_err("PANEL:ERR:%s:failed to recover panel\n", __func__);
+	panel->ktime_link_recovery = ktime_get();
 }
 
 #ifdef CONFIG_SUPPORT_INDISPLAY

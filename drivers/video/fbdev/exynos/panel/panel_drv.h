@@ -210,6 +210,7 @@ enum {
 	PANEL_WORK_CONN_DET,
 	PANEL_WORK_DIM_FLASH,
 	PANEL_WORK_CHECK_CONDITION,
+	PANEL_WORK_LINK_RECOVERY,
 	PANEL_WORK_MAX,
 };
 
@@ -364,6 +365,7 @@ struct panel_device {
 
 	ktime_t ktime_panel_on;
 	ktime_t ktime_panel_off;
+	ktime_t ktime_link_recovery;
 
 #ifdef CONFIG_SUPPORT_DIM_FLASH
 	struct dim_flash_result dim_flash_result;
