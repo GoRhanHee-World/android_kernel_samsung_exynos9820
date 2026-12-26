@@ -182,6 +182,8 @@ struct ffs_data {
 	refcount_t			ref;
 	/* how many files are opened (EP0 and others) */
 	atomic_t			opened;
+	/* how many of them are endpoint files */
+	atomic_t			epfiles_opened;
 
 	/* EP0 state */
 	enum ffs_state			state;
