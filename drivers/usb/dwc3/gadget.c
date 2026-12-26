@@ -123,18 +123,29 @@ static void dwc3_ep0_reset_state(struct dwc3 *dwc)
 {
 	unsigned int	dir;
 
+	if (!(dwc->eps[0]->flags & DWC3_EP_ENABLED))
+		return;
+
 	if (dwc->ep0state != EP0_SETUP_PHASE) {
 		dir = !!dwc->ep0_expect_in;
 		if (dwc->ep0state == EP0_DATA_PHASE)
 			dwc3_ep0_end_control_data(dwc, dwc->eps[dir]);
 		else
 			dwc3_ep0_end_control_data(dwc, dwc->eps[!dir]);
-
-		dwc->eps[0]->trb_enqueue = 0;
-		dwc->eps[1]->trb_enqueue = 0;
-
-		dwc3_ep0_stall_and_restart(dwc);
+	} else if (dwc->eps[0]->flags & DWC3_EP_BUSY) {
+		/* The SETUP TRB is queued, ep0 is ready for the host */
+		return;
 	}
+
+	/*
+	 * ep0state only leaves EP0_SETUP_PHASE when the function queues the
+	 * data stage. Without a SETUP TRB the core has a SETUP packet that
+	 * nobody answered, and it stays there until ep0 is stalled.
+	 */
+	dwc->eps[0]->trb_enqueue = 0;
+	dwc->eps[1]->trb_enqueue = 0;
+
+	dwc3_ep0_stall_and_restart(dwc);
 }
 
 #ifdef CONFIG_USB_TYPEC_MANAGER_NOTIFIER
@@ -2038,6 +2049,8 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on, int suspend)
 		dwc->pullups_connected = true;
 	} else {
 		dwc3_gadget_link_state_print(dwc, "STOP");
+		/* The core does not halt while a control transfer is pending */
+		dwc3_ep0_reset_state(dwc);
 		dwc3_gadget_disable_irq(dwc);
 		reg = dwc3_readl(dwc->regs, DWC3_DCTL);
 		reg &= ~DWC3_DCTL_ULSTCHNGREQ_MASK;
@@ -2145,6 +2158,8 @@ static int dwc3_gadget_run_stop_vbus(struct dwc3 *dwc, int is_on, int suspend)
 		dwc->pullups_connected = true;
 	} else {
 		dwc3_gadget_link_state_print(dwc, "STOP_VBUS");
+		/* The core does not halt while a control transfer is pending */
+		dwc3_ep0_reset_state(dwc);
 		dwc3_gadget_disable_irq(dwc);
 		dwc3_event_buffers_cleanup(dwc);
 		__dwc3_gadget_ep_disable(dwc->eps[1]);
@@ -3233,6 +3248,8 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 	dwc->gadget.speed = USB_SPEED_UNKNOWN;
 	dwc->setup_packet_pending = false;
 	usb_gadget_set_state(&dwc->gadget, USB_STATE_NOTATTACHED);
+
+	dwc3_ep0_reset_state(dwc);
 
 	complete(&dwc->disconnect);
 	dwc->connected = false;
