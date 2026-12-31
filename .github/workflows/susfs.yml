@@ -1,0 +1,118 @@
+name: Build ExtremeKRNL beyond2lte (KSU + SUSFS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: Branch or commit SHA
+        required: true
+        default: 'gorhanhee'
+      ksu_branch:
+        description: KernelSU branch or tag
+        required: true
+        default: 'main'
+      susfs_branch:
+        description: susfs4ksu branch
+        required: true
+        default: 'kernel-4.14'
+      defconfig:
+        description: Defconfig name
+        required: true
+        default: 'exynos9820-beyond2lte_defconfig'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.kernel_ref }}
+          path: kernel
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache cpio curl flex git kmod \
+            libelf-dev libncurses5-dev libssl-dev lz4 python3 python-is-python3 \
+            rsync tar unzip wget zip zlib1g-dev
+
+      - name: Install Clang toolchain
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/clang"
+          curl -sSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r510928.tar.gz" | tar -xz -C "$GITHUB_WORKSPACE/clang"
+
+      - name: Integrate KernelSU
+        working-directory: kernel
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" | bash -s "${{ github.event.inputs.ksu_branch }}"
+
+      - name: Clone susfs4ksu
+        run: |
+          git clone --depth=1 --branch "${{ github.event.inputs.susfs_branch }}" https://gitlab.com/simonpunk/susfs4ksu.git "$GITHUB_WORKSPACE/susfs4ksu"
+
+      - name: Apply SUSFS patches
+        working-directory: kernel
+        run: |
+          cp -r "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/fs/"* fs/
+          cp -r "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/include/linux/"* include/linux/
+          if [ -f "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" ]; then
+            cp "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" KernelSU/
+            (cd KernelSU && patch -p1 --forward < 10_enable_susfs_for_ksu.patch || true)
+          fi
+          if [ -f "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.14.patch" ]; then
+            cp "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.14.patch" .
+            patch -p1 --forward < 50_add_susfs_in_kernel-4.14.patch || true
+          fi
+
+      - name: Enable KernelSU and SUSFS configs
+        working-directory: kernel
+        run: |
+          CFG="arch/arm64/configs/${{ github.event.inputs.defconfig }}"
+          for opt in \
+            CONFIG_KSU=y \
+            CONFIG_KSU_SUSFS=y \
+            CONFIG_KSU_SUSFS_SUS_PATH=y \
+            CONFIG_KSU_SUSFS_SUS_MOUNT=y \
+            CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y \
+            CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y \
+            CONFIG_KSU_SUSFS_SUS_KSTAT=y \
+            CONFIG_KSU_SUSFS_SUS_OVERLAYFS=y \
+            CONFIG_KSU_SUSFS_TRY_UMOUNT=y \
+            CONFIG_KSU_SUSFS_SPOOF_UNAME=y \
+            CONFIG_KSU_SUSFS_ENABLE_LOG=y \
+            CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y \
+            CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y \
+            CONFIG_KSU_SUSFS_OPEN_REDIRECT=y; do
+            key="${opt%%=*}"
+            sed -i "/^${key}=/d;/^# ${key} is not set/d" "$CFG"
+            echo "$opt" >> "$CFG"
+          done
+
+      - name: Build kernel
+        working-directory: kernel
+        env:
+          PATH: ${{ github.workspace }}/clang/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          ARCH: arm64
+          SUBARCH: arm64
+          CC: clang
+          CLANG_TRIPLE: aarch64-linux-gnu-
+          CROSS_COMPILE: aarch64-linux-gnu-
+          CROSS_COMPILE_ARM32: arm-linux-gnueabi-
+        run: |
+          make O=out "${{ github.event.inputs.defconfig }}"
+          make -j"$(nproc --all)" O=out Image dtbs
+
+      - name: Package build outputs
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out_artifacts"
+          cp kernel/out/arch/arm64/boot/Image "$GITHUB_WORKSPACE/out_artifacts/"
+          find kernel/out/arch/arm64/boot/dts -name '*.dtb' -exec cp {} "$GITHUB_WORKSPACE/out_artifacts/" \; 2>/dev/null || true
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ExtremeKRNL-beyond2lte-ksu-susfs
+          path: out_artifacts/
