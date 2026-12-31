@@ -143,12 +143,165 @@ jobs:
               f.write("\n".join(out))
           PY
 
-          patch -p1 --forward -f --batch --reject-file=/tmp/susfs_kernel.rej < /tmp/susfs_kernel_only.patch || {
-            echo "=== Kernel SUSFS rejects ===" >&2
-            cat /tmp/susfs_kernel.rej >&2 || true
-            find . -name '*.rej' >&2 || true
-            exit 1
+          patch_status=0
+          patch -p1 --forward -f --batch --reject-file=/tmp/susfs_kernel.rej < /tmp/susfs_kernel_only.patch || patch_status=$?
+
+          # Only known Exynos 9820 context rejects are handled below. Any
+          # changed upstream patch layout or additional reject remains fatal.
+          PATCH_STATUS="$patch_status" python3 <<'PY'
+          import os
+          from pathlib import Path
+          import re
+
+          expected_rejects = {
+              "fs/namespace.c": 2,
+              "fs/proc/cmdline.c": 1,
+              "fs/proc/task_mmu.c": 1,
+              "kernel/sys.c": 1,
           }
+          reject_file = Path("/tmp/susfs_kernel.rej")
+          status = int(os.environ["PATCH_STATUS"])
+          if status == 0:
+              if reject_file.exists() and reject_file.stat().st_size:
+                  raise RuntimeError("patch reported success but left SUSFS rejects")
+              raise SystemExit(0)
+          if status != 1 or not reject_file.exists():
+              raise RuntimeError(f"SUSFS patch failed unexpectedly (exit {status})")
+
+          rejected = {}
+          current = None
+          for line in reject_file.read_text().splitlines():
+              match = re.match(r"^--- (\S+)$", line)
+              if match:
+                  current = match.group(1)
+                  rejected.setdefault(current, 0)
+              elif line.startswith("@@ "):
+                  if current is None:
+                      raise RuntimeError("malformed SUSFS reject file")
+                  rejected[current] += 1
+          if rejected != expected_rejects:
+              raise RuntimeError(f"unexpected SUSFS rejects: {rejected}")
+
+          def replace_once(path, old, new):
+              p = Path(path)
+              text = p.read_text()
+              if new not in text:
+                  if old not in text:
+                      raise RuntimeError(f"compatibility anchor missing in {path}: {old}")
+                  text = text.replace(old, new, 1)
+                  p.write_text(text)
+
+          replace_once(
+              "fs/namespace.c",
+              "#include <linux/fslog.h>\n",
+              "#include <linux/fslog.h>\n\n"
+              "#if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)\n"
+              "#include <linux/susfs_def.h>\n"
+              "#endif\n"
+              "\n"
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+              "extern bool susfs_is_current_ksu_domain(void);\n"
+              "extern bool susfs_is_current_zygote_domain(void);\n"
+              "\n"
+              "static DEFINE_IDA(susfs_mnt_id_ida);\n"
+              "static DEFINE_IDA(susfs_mnt_group_ida);\n"
+              "static int susfs_mnt_id_start = DEFAULT_SUS_MNT_ID;\n"
+              "static int susfs_mnt_group_start = DEFAULT_SUS_MNT_GROUP_ID;\n"
+              "\n"
+              "#define CL_ZYGOTE_COPY_MNT_NS BIT(24)\n"
+              "#define CL_COPY_MNT_NS BIT(25)\n"
+              "#endif\n"
+              "\n"
+              "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT\n"
+              "extern void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname);\n"
+              "bool susfs_is_auto_add_sus_ksu_default_mount_enabled = true;\n"
+              "#endif\n"
+              "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT\n"
+              "extern int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target);\n"
+              "bool susfs_is_auto_add_sus_bind_mount_enabled = true;\n"
+              "#endif\n"
+              "#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT\n"
+              "extern void susfs_auto_add_try_umount_for_bind_mount(struct path *path);\n"
+              "bool susfs_is_auto_add_try_umount_for_bind_mount_enabled = true;\n"
+              "#endif\n"
+          )
+          replace_once(
+              "fs/namespace.c",
+              "\tif (user_ns != ns->user_ns)\n"
+              "\t\tcopy_flags |= CL_SHARED_TO_SLAVE | CL_UNPRIVILEGED;\n",
+              "\tif (user_ns != ns->user_ns)\n"
+              "\t\tcopy_flags |= CL_SHARED_TO_SLAVE | CL_UNPRIVILEGED;\n"
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+              "\t/* Always let clone_mnt() in copy_tree() know it is from copy_mnt_ns() */\n"
+              "\tcopy_flags |= CL_COPY_MNT_NS;\n"
+              "\tif (is_zygote_pid) {\n"
+              "\t\t/* Let clone_mnt() in copy_tree() know this is run by zygote */\n"
+              "\t\tcopy_flags |= CL_ZYGOTE_COPY_MNT_NS;\n"
+              "\t}\n"
+              "#endif\n"
+          )
+          replace_once(
+              "fs/proc/cmdline.c",
+              "#include <asm/setup.h>\n",
+              "#include <asm/setup.h>\n"
+              "\n"
+              "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+              "extern int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);\n"
+              "#endif\n"
+          )
+          replace_once(
+              "fs/proc/cmdline.c",
+              "static int cmdline_proc_show(struct seq_file *m, void *v)\n"
+              "{\n",
+              "static int cmdline_proc_show(struct seq_file *m, void *v)\n"
+              "{\n"
+              "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
+              "\tif (!susfs_spoof_cmdline_or_bootconfig(m)) {\n"
+              "\t\tseq_putc(m, '\\n');\n"
+              "\t\treturn 0;\n"
+              "\t}\n"
+              "#endif\n"
+          )
+          replace_once(
+              "fs/proc/task_mmu.c",
+              "#include <linux/mm_inline.h>\n",
+              "#include <linux/mm_inline.h>\n"
+              "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n"
+              "#include <linux/susfs_def.h>\n"
+              "#endif\n"
+          )
+          replace_once(
+              "kernel/sys.c",
+              "\treturn ret;\n"
+              "}\n"
+              "\n"
+              "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n",
+              "\treturn ret;\n"
+              "}\n"
+              "\n"
+              "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+              "extern void susfs_spoof_uname(struct new_utsname *tmp);\n"
+              "#endif\n"
+              "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n"
+          )
+          replace_once(
+              "kernel/sys.c",
+              "\tdown_read(&uts_sem);\n"
+              "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n",
+              "\tdown_read(&uts_sem);\n"
+              "\tmemcpy(&tmp, utsname(), sizeof(tmp));\n"
+              "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
+              "\tsusfs_spoof_uname(&tmp);\n"
+              "#endif\n"
+          )
+          PY
+
+          if find . -name '*.rej' -print -quit | grep -q .; then
+            echo "Unexpected SUSFS reject file in the source tree" >&2
+            find . -name '*.rej' -print >&2
+            exit 1
+          fi
+          rm -f /tmp/susfs_kernel.rej
 
           shopt -s nullglob
           cfgs=(arch/arm64/configs/*"$DEVICE"*defconfig arch/arm64/configs/*exynos9820*defconfig)
