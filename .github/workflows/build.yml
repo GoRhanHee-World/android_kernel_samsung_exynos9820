@@ -118,12 +118,6 @@ jobs:
           cp -rf "$patches_dir/fs/"* fs/
           cp -rf "$patches_dir/include/linux/"* include/linux/
 
-          ksu_patch="$(find "$patches_dir/KernelSU" -maxdepth 1 -name '*susfs*ksu*.patch' | head -n1 || true)"
-          if [ -n "$ksu_patch" ] && [ -d KernelSU ]; then
-            cp "$ksu_patch" KernelSU/
-            (cd KernelSU && patch -p1 --forward < "$(basename "$ksu_patch")")
-          fi
-
           kver="$(make -s kernelversion | awk -F. '{print $1"."$2}')"
           k_patch="$(ls "$patches_dir"/50_add_susfs_in_kernel-"$kver"*.patch 2>/dev/null | head -n1 || true)"
           if [ -z "$k_patch" ]; then
@@ -131,7 +125,30 @@ jobs:
             ls -la "$patches_dir" >&2
             exit 1
           fi
-          patch -p1 --forward < "$k_patch"
+
+          # Remove KernelSU diff hunks so patch does not prompt or break the BakaSU submodule.
+          python3 - "$k_patch" /tmp/susfs_kernel_only.patch <<'PY'
+          import sys
+          src, dst = sys.argv[1], sys.argv[2]
+          with open(src, "r", encoding="utf-8", errors="replace") as f:
+              text = f.read()
+          parts = text.split("\ndiff --git ")
+          out = [parts[0]]
+          for p in parts[1:]:
+              header = p.splitlines()[0]
+              if "b/KernelSU/" in header or "a/KernelSU/" in header:
+                  continue
+              out.append("diff --git " + p)
+          with open(dst, "w", encoding="utf-8") as f:
+              f.write("\n".join(out))
+          PY
+
+          patch -p1 --forward -f --batch --reject-file=/tmp/susfs_kernel.rej < /tmp/susfs_kernel_only.patch || {
+            echo "=== Kernel SUSFS rejects ===" >&2
+            cat /tmp/susfs_kernel.rej >&2 || true
+            find . -name '*.rej' >&2 || true
+            exit 1
+          }
 
           shopt -s nullglob
           cfgs=(arch/arm64/configs/*"$DEVICE"*defconfig arch/arm64/configs/*exynos9820*defconfig)
