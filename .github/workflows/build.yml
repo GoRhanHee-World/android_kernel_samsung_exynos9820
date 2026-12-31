@@ -303,10 +303,9 @@ jobs:
           fi
           rm -f /tmp/susfs_kernel.rej
 
-          shopt -s nullglob
-          cfgs=(arch/arm64/configs/*"$DEVICE"*defconfig arch/arm64/configs/*exynos9820*defconfig)
-          if [ "${#cfgs[@]}" -eq 0 ]; then
-            echo "No matching defconfig found for $DEVICE" >&2
+          ksu_cfg=arch/arm64/configs/ksu.config
+          if [ ! -f "$ksu_cfg" ]; then
+            echo "Missing KernelSU config fragment: $ksu_cfg" >&2
             exit 1
           fi
 
@@ -327,12 +326,10 @@ jobs:
             CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
           )
 
-          for cfg in "${cfgs[@]}"; do
-            for opt in "${opts[@]}"; do
-              key="${opt%%=*}"
-              sed -i "/^${key}=/d;/^# ${key} is not set/d" "$cfg"
-              echo "$opt" >> "$cfg"
-            done
+          for opt in "${opts[@]}"; do
+            key="${opt%%=*}"
+            sed -i "/^${key}=/d;/^# ${key} is not set/d" "$ksu_cfg"
+            echo "$opt" >> "$ksu_cfg"
           done
 
       - name: Build kernel
