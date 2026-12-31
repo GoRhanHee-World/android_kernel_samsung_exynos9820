@@ -12,6 +12,18 @@ on:
         description: Also build recovery images (artifact only, not released)
         type: boolean
         default: false
+      susfs:
+        description: Also build SUSFS + BakaSU kernels (artifact only unless added to publish)
+        type: boolean
+        default: false
+      susfs_repo:
+        description: susfs4ksu git URL
+        type: string
+        default: https://gitlab.com/simonpunk/susfs4ksu.git
+      susfs_ref:
+        description: Branch, tag, or commit in susfs4ksu
+        type: string
+        default: kernel-4.14
   workflow_call:
     inputs:
       device:
@@ -23,6 +35,15 @@ on:
       recovery:
         type: boolean
         default: false
+      susfs:
+        type: boolean
+        default: false
+      susfs_repo:
+        type: string
+        default: https://gitlab.com/simonpunk/susfs4ksu.git
+      susfs_ref:
+        type: string
+        default: kernel-4.14
 
 permissions:
   contents: write
@@ -33,7 +54,7 @@ jobs:
     outputs:
       build_date: ${{ steps.date.outputs.build_date }}
       devices: ${{ inputs.device == 'all' && '["beyond0lte","beyond1lte","beyond2lte","beyondx","d1","d1xks","d2s","d2x","d2xks"]' || format('["{0}"]', inputs.device) }}
-      modes: ${{ inputs.recovery && '["stock","ksu","recovery"]' || '["stock","ksu"]' }}
+      modes: ${{ inputs.recovery && (inputs.susfs && '["stock","ksu","susfs","recovery"]' || '["stock","ksu","recovery"]') || (inputs.susfs && '["stock","ksu","susfs"]' || '["stock","ksu"]') }}
     steps:
       - name: Choose a shared build date for every mode
         id: date
@@ -56,6 +77,8 @@ jobs:
       DEVICE: ${{ matrix.device }}
       BUILD_MODE: ${{ matrix.build_mode }}
       BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+      SUSFS_REPO: ${{ inputs.susfs_repo }}
+      SUSFS_REF: ${{ inputs.susfs_ref }}
       TZ: Asia/Seoul
     steps:
       - name: Check out
@@ -82,12 +105,72 @@ jobs:
             ~/.neutron-tc
           key: neutron-clang-18-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.sh') }}
 
+      - name: Apply SUSFS patches (susfs mode only)
+        if: ${{ matrix.build_mode == 'susfs' }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/susfs4ksu
+          git clone --depth=1 --branch "$SUSFS_REF" "$SUSFS_REPO" /tmp/susfs4ksu
+
+          patches_dir="/tmp/susfs4ksu/kernel_patches"
+          [ -d "$patches_dir" ] || { echo "Missing $patches_dir" >&2; exit 1; }
+
+          cp -rf "$patches_dir/fs/"* fs/
+          cp -rf "$patches_dir/include/linux/"* include/linux/
+
+          ksu_patch="$(find "$patches_dir/KernelSU" -maxdepth 1 -name '*susfs*ksu*.patch' | head -n1 || true)"
+          if [ -n "$ksu_patch" ] && [ -d KernelSU ]; then
+            cp "$ksu_patch" KernelSU/
+            (cd KernelSU && patch -p1 --forward < "$(basename "$ksu_patch")")
+          fi
+
+          kver="$(make -s kernelversion | awk -F. '{print $1"."$2}')"
+          k_patch="$(ls "$patches_dir"/50_add_susfs_in_kernel-"$kver"*.patch 2>/dev/null | head -n1 || true)"
+          if [ -z "$k_patch" ]; then
+            echo "No SUSFS kernel patch found for $kver in $patches_dir" >&2
+            ls -la "$patches_dir" >&2
+            exit 1
+          fi
+          patch -p1 --forward < "$k_patch"
+
+          shopt -s nullglob
+          cfgs=(arch/arm64/configs/*"$DEVICE"*defconfig arch/arm64/configs/*exynos9820*defconfig)
+          if [ "${#cfgs[@]}" -eq 0 ]; then
+            echo "No matching defconfig found for $DEVICE" >&2
+            exit 1
+          fi
+
+          opts=(
+            CONFIG_KSU=y
+            CONFIG_KSU_SUSFS=y
+            CONFIG_KSU_SUSFS_SUS_PATH=y
+            CONFIG_KSU_SUSFS_SUS_MOUNT=y
+            CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+            CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+            CONFIG_KSU_SUSFS_SUS_KSTAT=y
+            CONFIG_KSU_SUSFS_SUS_OVERLAYFS=y
+            CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+            CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+            CONFIG_KSU_SUSFS_ENABLE_LOG=y
+            CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+            CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+            CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          )
+
+          for cfg in "${cfgs[@]}"; do
+            for opt in "${opts[@]}"; do
+              key="${opt%%=*}"
+              sed -i "/^${key}=/d;/^# ${key} is not set/d" "$cfg"
+              echo "$opt" >> "$cfg"
+            done
+          done
+
       - name: Build kernel
         id: build
         run: |
           start_time=$SECONDS
           case "$BUILD_MODE" in
-            ksu) args=(--ksu y) ;;
+            ksu|susfs) args=(--ksu y) ;;
             recovery) args=(--recovery y) ;;
             *) args=(--ksu n) ;;
           esac
@@ -126,11 +209,16 @@ jobs:
           if grep -qx 'CONFIG_KSU=y' out/.config; then
             ksu_version="$(git -C KernelSU describe --tags --always) ($((30700 + $(git -C KernelSU rev-list --count HEAD))))"
           fi
-          if [ "$BUILD_MODE" = ksu ] && [ "$ksu_version" = Disabled ]; then
+          if [[ "$BUILD_MODE" == "ksu" || "$BUILD_MODE" == "susfs" ]] && [ "$ksu_version" = Disabled ]; then
             echo "KernelSU was not enabled in the generated configuration." >&2
             exit 1
-          elif [ "$BUILD_MODE" != ksu ] && [ "$ksu_version" != Disabled ]; then
+          elif [[ "$BUILD_MODE" != "ksu" && "$BUILD_MODE" != "susfs" ]] && [ "$ksu_version" != Disabled ]; then
             echo "KernelSU is enabled in the $BUILD_MODE configuration." >&2
+            exit 1
+          fi
+
+          if [ "$BUILD_MODE" = susfs ] && ! grep -qx 'CONFIG_KSU_SUSFS=y' out/.config; then
+            echo "CONFIG_KSU_SUSFS was not enabled in the generated configuration." >&2
             exit 1
           fi
 
